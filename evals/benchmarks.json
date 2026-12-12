@@ -1,0 +1,10 @@
+[
+  { "id": "todo", "idea": "A to-do list where I can add, complete and delete tasks, saved in localStorage" },
+  { "id": "tip", "idea": "A tip calculator that splits the bill between a number of people" },
+  { "id": "pomodoro", "idea": "A pomodoro timer with start, pause, reset and a session counter" },
+  { "id": "units", "idea": "A unit converter for length, weight and temperature" },
+  { "id": "quiz", "idea": "A 5-question multiple choice quiz about space with a final score" },
+  { "id": "tictactoe", "idea": "Two-player tic-tac-toe that detects wins and draws, with a restart button" },
+  { "id": "habits", "idea": "A habit tracker with a 7-day checkbox grid per habit and streak counts" },
+  { "id": "notes", "idea": "A markdown notepad with a live preview pane, no external libraries" }
+]

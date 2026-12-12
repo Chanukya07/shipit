@@ -1,0 +1,106 @@
+import { runCoder, runCoderFix } from "./agents/coder";
+import { runPlanner } from "./agents/planner";
+import { runReviewer } from "./agents/reviewer";
+import type { AgentContext } from "./agents/base";
+import { blockingFailures, runStaticChecks, toFileMap } from "./checks";
+import type { AgentName, AgentUsage, Emit, EventInput, RunResult } from "./events";
+import type { LLMProvider } from "./llm";
+import type { CheckResult, GeneratedFile, Issue, Plan, Review } from "./schemas";
+
+export const MAX_ATTEMPTS = 3;
+
+export interface RunOptions {
+  idea: string;
+  provider: LLMProvider;
+  emit: Emit;
+  signal?: AbortSignal;
+  maxAttempts?: number;
+  /** Skip planning and go straight to a fix pass (used for "fix runtime errors"). */
+  repair?: { plan: Plan; files: GeneratedFile[]; issues: Issue[] };
+}
+
+/**
+ * The orchestrator: Planner -> Coder -> (static checks + Reviewer) -> Coder fix -> ...
+ * It loops until the reviewer approves and no blocking check fails, or attempts run out.
+ */
+export async function runPipeline(opts: RunOptions): Promise<RunResult> {
+  const started = Date.now();
+  const runId = Math.random().toString(36).slice(2, 10);
+  const usage: Record<string, AgentUsage> = {};
+  const emit = (e: EventInput) => opts.emit({ ...e, at: Date.now() } as Parameters<Emit>[0]);
+  const ctx: AgentContext = { provider: opts.provider, emit, usage, signal: opts.signal };
+  const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
+
+  const step = async <T>(agent: AgentName, attempt: number, start: string, fn: () => Promise<T>, end: (v: T) => string) => {
+    emit({ type: "agent_start", agent, attempt, message: start });
+    const t0 = Date.now();
+    const value = await fn();
+    emit({ type: "agent_end", agent, attempt, message: end(value), durationMs: Date.now() - t0 });
+    return value;
+  };
+
+  emit({ type: "run_start", runId, provider: opts.provider.name, model: opts.provider.model });
+
+  let plan: Plan;
+  if (opts.repair) {
+    plan = opts.repair.plan;
+    emit({ type: "log", agent: "orchestrator", message: `Repair run: ${opts.repair.issues.length} reported problem(s).` });
+  } else {
+    plan = await step("planner", 1, "Turning the idea into a spec", () => runPlanner(ctx, opts.idea), (p) =>
+      `Planned "${p.appName}": ${p.features.length} features, ${p.uiElements.length} UI elements, ${p.acceptanceCriteria.length} acceptance criteria`,
+    );
+  }
+  emit({ type: "plan", plan });
+
+  let files: GeneratedFile[] = opts.repair?.files ?? [];
+  let issues: Issue[] = opts.repair?.issues ?? [];
+  let checks: CheckResult[] = [];
+  let review: Review | null = null;
+  let attempt = 0;
+
+  while (attempt < maxAttempts) {
+    attempt++;
+    const fixing = files.length > 0;
+    const code = await step(
+      "coder",
+      attempt,
+      fixing ? `Fixing ${issues.length} problem(s)` : "Writing index.html, style.css and app.js",
+      () => (fixing ? runCoderFix(ctx, plan, files, issues) : runCoder(ctx, plan)),
+      (c) => `Wrote ${c.files.map((f) => `${f.path} (${f.content.split("\n").length} lines)`).join(", ")}`,
+    );
+    files = code.files;
+    emit({ type: "files", attempt, files, notes: code.notes });
+
+    const fileMap = toFileMap(files);
+    checks = runStaticChecks(fileMap, plan);
+    emit({ type: "checks", attempt, results: checks });
+
+    review = await step(
+      "reviewer",
+      attempt,
+      "Inspecting the code against the spec",
+      () => runReviewer(ctx, plan, fileMap, checks),
+      (r) => (r.passed ? "Approved" : `Requested changes: ${r.issues.filter((i) => i.severity === "blocker").length} blocker(s)`),
+    );
+    emit({ type: "review", attempt, review });
+
+    const blockers = review.issues.filter((i) => i.severity === "blocker");
+    if (review.passed && blockingFailures(checks).length === 0) break;
+    if (attempt < maxAttempts) {
+      emit({ type: "log", agent: "orchestrator", message: `Attempt ${attempt} not approved. Sending ${blockers.length} blocker(s) back to the coder.` });
+    }
+    // Only blockers go back to the coder; minor polish isn't worth another round trip.
+    issues = blockers.length ? blockers : review.issues;
+  }
+
+  const passed = Boolean(review?.passed) && blockingFailures(checks).length === 0;
+  emit({
+    type: "log",
+    agent: "orchestrator",
+    message: passed ? `Shipped after ${attempt} attempt(s).` : `Stopped after ${attempt} attempt(s) with open issues; showing the best version.`,
+  });
+
+  const result: RunResult = { runId, passed, attempts: attempt, plan, files, review, checks, durationMs: Date.now() - started, usage };
+  emit({ type: "done", result });
+  return result;
+}
