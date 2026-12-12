@@ -2,7 +2,7 @@
 
 **A multi-agent AI software engineer.** Type a one-line app idea. A Planner agent writes a spec, a Coder agent builds it, a tool-using Reviewer agent inspects it, and the loop self-corrects until the app passes. You watch every step stream live, then run the result in a sandboxed preview, download it, or deploy it.
 
-**Live demo:** LIVE_URL
+**Live demo:** https://shipit-phi.vercel.app
 
 ![Next.js](https://img.shields.io/badge/Next.js-16-black) ![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178c6) ![Groq](https://img.shields.io/badge/LLM-Groq-f55036) ![Tests](https://img.shields.io/badge/tests-vitest-6e9f18)
 
