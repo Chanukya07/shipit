@@ -9,16 +9,28 @@ export interface AgentContext {
   signal?: AbortSignal;
 }
 
-export async function callModel(ctx: AgentContext, agent: AgentName, req: Omit<ChatRequest, "agent" | "onRetry">): Promise<ChatResponse> {
+/** Planning and reviewing run on the fast model; writing code gets the strongest one. */
+const FAST_AGENTS = new Set<AgentName>(["planner", "reviewer"]);
+
+export async function callModel(
+  ctx: AgentContext,
+  agent: AgentName,
+  req: Omit<ChatRequest, "agent" | "onRetry" | "onModelSwitch" | "fast">,
+): Promise<ChatResponse> {
   if (ctx.signal?.aborted) throw new Error("Run cancelled");
   const res = await ctx.provider.chat({
     ...req,
     agent,
+    fast: FAST_AGENTS.has(agent),
+    onModelSwitch: ({ from, to }) =>
+      ctx.emit({ type: "retry", agent, reason: `${from} hit its rate limit; switching to ${to}.` }),
     onRetry: ({ attempt, delayMs, error }) =>
       ctx.emit({
         type: "retry",
         agent,
-        reason: `Model call failed (${error.message.slice(0, 120)}). Retry ${attempt} in ${Math.round(delayMs)}ms.`,
+        reason: /\b429\b|rate limit/i.test(error.message)
+          ? `Free-tier token limit reached on every model. Waiting ${Math.ceil(delayMs / 1000)}s for it to reset (retry ${attempt}).`
+          : `Model call failed (${error.message.slice(0, 120)}). Retry ${attempt} in ${Math.ceil(delayMs / 1000)}s.`,
       }),
   });
   const u = (ctx.usage[agent] ??= { calls: 0, promptTokens: 0, completionTokens: 0 });

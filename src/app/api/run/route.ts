@@ -99,6 +99,8 @@ export async function POST(req: Request) {
 function friendlyError(err: Error): string {
   const msg = err.message || "Unknown error";
   if (/\b401\b|invalid api key|invalid_api_key/i.test(msg)) return "The LLM provider rejected the API key. Check GROQ_API_KEY in Vercel.";
-  if (/\b429\b/.test(msg)) return "The LLM provider is rate limiting this demo right now. Try again in a minute.";
+  if (/\b429\b|rate limit/i.test(msg)) {
+    return "Groq's free tier allows about 8,000 tokens per minute per model, and this run used them all up. Wait a minute and try again.";
+  }
   return msg.slice(0, 300);
 }

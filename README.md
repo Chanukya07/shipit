@@ -16,7 +16,7 @@
 | **Tool use** | The Reviewer calls `run_static_checks`, `read_file`, `search_code`, `list_files` and must finish with `submit_review` ([`reviewer.ts`](src/lib/agents/reviewer.ts)) |
 | **Structured outputs** | Strict JSON-Schema outputs for plan and code, re-validated with Zod; invalid output is fed back to the model for one repair try ([`base.ts`](src/lib/agents/base.ts)) |
 | **Grounding LLM judgment in facts** | Deterministic static checks (JS parsed with Acorn, DOM-id contract, linked assets) always override an optimistic LLM verdict ([`checks.ts`](src/lib/checks.ts)) |
-| **Reliability** | Exponential backoff with jitter and `Retry-After`, provider fallback (Groq → OpenRouter), per-step limits, cancellation |
+| **Reliability** | Rate-limit-aware model rotation (a 429 on one model switches to the next at once), backoff that honours `Retry-After` and Groq's token-reset headers, provider fallback (Groq → OpenRouter), per-step limits, cancellation |
 | **Streaming UX** | NDJSON event stream from a Node route handler, rendered as a live agent timeline |
 | **Evals** | A benchmark harness with pass rates, first-try rate, runtime smoke tests in jsdom, latency and token cost ([`evals/`](evals)) |
 | **Safety** | Generated code only runs in a sandboxed iframe in the visitor's browser, never on the server. Per-IP rate limit and prompt length cap on the public demo |
@@ -90,7 +90,10 @@ npm run eval -- --mock   # check the harness itself offline
 | Variable | Required | Purpose |
 | --- | --- | --- |
 | `GROQ_API_KEY` | yes | LLM provider (Groq, OpenAI-compatible API) |
-| `GROQ_MODEL` | no | Defaults to `openai/gpt-oss-120b` |
+| `GROQ_MODEL` | no | Coder model. Defaults to `openai/gpt-oss-120b` |
+| `GROQ_FAST_MODEL` | no | Planner and reviewer model. Defaults to `openai/gpt-oss-20b` |
+| `GROQ_FALLBACK_MODELS` | no | Comma-separated models to switch to on a rate limit. Defaults to `openai/gpt-oss-20b,qwen/qwen3.8-27b` |
+| `GROQ_REASONING_EFFORT` | no | `low` (default), `medium` or `high` for gpt-oss models |
 | `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | no | Fallback provider if Groq is missing or keeps failing |
 | `VERCEL_TOKEN` / `VERCEL_TEAM_ID` | no | Shows a "Deploy to Vercel" button for generated apps |
 | `SHIPIT_MOCK` | no | `1` = offline scripted LLM for development |
@@ -109,6 +112,7 @@ Without any key the site still deploys and shows a friendly "add `GROQ_API_KEY`"
 - **No server-side execution of generated code.** The public server only parses code (Acorn). Execution happens in a sandboxed iframe (`allow-scripts`, no same-origin) or, for evals, in jsdom on your own machine.
 - **LLM verdicts are checked, not trusted.** A failing blocker check always overrides the Reviewer.
 - **Fetch, not SDKs.** Groq and OpenRouter share the OpenAI wire format, so one 150-line client handles both, with retries and fallback.
+- **Built for free-tier limits.** Groq's free tier allows about 8K tokens per minute per model. The planner and reviewer use a small model so the coder keeps the big model's budget, the reviewer reads only the files it needs, and a rate-limited model is swapped for another before the run waits.
 - **In-memory rate limiting.** Per serverless instance, zero infrastructure. Swap in Redis/Upstash for strict global limits.
 
 ## Project layout

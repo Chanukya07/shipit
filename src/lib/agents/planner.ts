@@ -23,6 +23,6 @@ export async function runPlanner(ctx: AgentContext, idea: string): Promise<Plan>
     jsonSchema: PlanJsonSchema as unknown as Record<string, unknown>,
     zod: PlanSchema,
     temperature: 0.3,
-    maxTokens: 4096,
+    maxTokens: 3000,
   });
 }

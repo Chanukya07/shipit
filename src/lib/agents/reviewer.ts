@@ -14,7 +14,8 @@ Decide whether the generated app meets the spec. Use your tools to inspect the c
 
 Process:
 1. Call run_static_checks first.
-2. Read the files you need with read_file (or search_code for specific things).
+2. Read only what you need: usually app.js and index.html. Skip style.css unless a criterion is about looks.
+   Prefer search_code for specific things; every file you read costs tokens on every later step.
 3. For each acceptance criterion, decide met/not met and cite evidence from the code.
 4. Finish by calling submit_review exactly once.
 
@@ -22,7 +23,7 @@ Severity: "blocker" = the app breaks, a criterion is unmet, or a static check fa
 "minor" = polish. Set passed=true only when every criterion is met and there are no blockers.
 Be strict but fair; don't invent problems.`;
 
-const MAX_STEPS = 8;
+const MAX_STEPS = 6;
 
 export const reviewerTools: ToolDefinition[] = [
   {
@@ -140,7 +141,7 @@ export async function runReviewer(
   ];
 
   for (let step = 1; step <= MAX_STEPS; step++) {
-    const res = await callModel(ctx, "reviewer", { messages, tools: reviewerTools, temperature: 0, maxTokens: 6000 });
+    const res = await callModel(ctx, "reviewer", { messages, tools: reviewerTools, temperature: 0, maxTokens: 3000 });
     messages.push({ role: "assistant", content: res.content, tool_calls: res.toolCalls.length ? res.toolCalls : undefined });
 
     if (!res.toolCalls.length) {

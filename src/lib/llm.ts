@@ -38,8 +38,12 @@ export interface ChatRequest {
   responseSchema?: { name: string; schema: Record<string, unknown> };
   temperature?: number;
   maxTokens?: number;
+  /** Prefer the provider's fast model (planning, reviewing). */
+  fast?: boolean;
   /** Called before each transient-error retry (429, 5xx, network). */
   onRetry?: (info: { attempt: number; delayMs: number; error: Error }) => void;
+  /** Called when a rate-limited model is swapped for the next one. */
+  onModelSwitch?: (info: { from: string; to: string }) => void;
 }
 
 export interface Usage {
@@ -51,6 +55,8 @@ export interface ChatResponse {
   content: string | null;
   toolCalls: ToolCall[];
   usage: Usage;
+  /** The model that actually answered (may differ after a rate-limit switch). */
+  model?: string;
 }
 
 export interface LLMProvider {
@@ -107,32 +113,88 @@ interface OpenAICompatibleConfig {
   name: string;
   baseUrl: string;
   apiKey: string;
-  model: string;
+  /** Model rotation order. On a rate limit (429) the next model is tried at once. */
+  models: string[];
+  /** Model used first for light work (planning, reviewing). Defaults to the second model. */
+  fastModel?: string;
   extraHeaders?: Record<string, string>;
-  extraBody?: Record<string, unknown>;
+  /** Groq gpt-oss models accept reasoning_effort; lower effort = fewer tokens per minute. */
+  reasoningEffort?: "low" | "medium" | "high";
 }
+
+/** Parses Groq-style durations such as "7.66s", "1m2.5s" or "250ms". */
+export function parseDurationMs(value: string | null): number | undefined {
+  if (!value) return undefined;
+  const asNumber = Number(value);
+  if (Number.isFinite(asNumber)) return asNumber * 1000;
+  let total = 0;
+  let matched = false;
+  for (const m of value.matchAll(/([\d.]+)(ms|h|m|s)/g)) {
+    matched = true;
+    const n = Number(m[1]);
+    total += m[2] === "ms" ? n : m[2] === "s" ? n * 1000 : m[2] === "m" ? n * 60_000 : n * 3_600_000;
+  }
+  return matched ? total : undefined;
+}
+
+type RateLimitedError = LLMError & { retryAfterMs?: number };
 
 export class OpenAICompatibleProvider implements LLMProvider {
   readonly name: string;
   readonly model: string;
 
   constructor(private readonly cfg: OpenAICompatibleConfig) {
+    if (!cfg.models.length) throw new Error("at least one model is required");
     this.name = cfg.name;
-    this.model = cfg.model;
+    this.model = cfg.models[0];
+  }
+
+  /** Strong model first for code, fast model first for planning and review; the rest follow as fallbacks. */
+  modelOrder(fast: boolean): string[] {
+    const first = fast ? (this.cfg.fastModel ?? this.cfg.models[1] ?? this.cfg.models[0]) : this.cfg.models[0];
+    return [first, ...this.cfg.models.filter((m) => m !== first)];
   }
 
   chat(req: ChatRequest): Promise<ChatResponse> {
-    return withRetry(() => this.chatOnce(req), { onRetry: req.onRetry });
+    // Rate limits on free tiers are per model, so rotate models before waiting.
+    return withRetry(
+      async () => {
+        const order = this.modelOrder(Boolean(req.fast));
+        let shortestWait: number | undefined;
+        let lastError: LLMError | undefined;
+        for (let i = 0; i < order.length; i++) {
+          try {
+            return await this.chatOnce(req, order[i]);
+          } catch (err) {
+            if (!(err instanceof LLMError) || err.status !== 429) throw err;
+            lastError = err;
+            const wait = (err as RateLimitedError).retryAfterMs;
+            if (wait !== undefined) shortestWait = Math.min(shortestWait ?? Infinity, wait);
+            if (order[i + 1]) req.onModelSwitch?.({ from: order[i], to: order[i + 1] });
+          }
+        }
+        const error: RateLimitedError = new LLMError(
+          `rate limited on every model (${order.join(", ")}): ${lastError?.message ?? ""}`,
+          429,
+          true,
+        );
+        error.retryAfterMs = shortestWait;
+        throw error;
+      },
+      { onRetry: req.onRetry, attempts: 5, maxDelayMs: 45_000 },
+    );
   }
 
-  private async chatOnce(req: ChatRequest): Promise<ChatResponse> {
+  private async chatOnce(req: ChatRequest, model: string): Promise<ChatResponse> {
     const body: Record<string, unknown> = {
-      model: this.cfg.model,
+      model,
       messages: req.messages,
       temperature: req.temperature ?? 0.2,
       max_completion_tokens: req.maxTokens ?? 8192,
-      ...this.cfg.extraBody,
     };
+    if (this.cfg.reasoningEffort && model.startsWith("openai/gpt-oss")) {
+      body.reasoning_effort = this.cfg.reasoningEffort;
+    }
     if (req.tools?.length) {
       body.tools = req.tools;
       body.tool_choice = "auto";
@@ -166,15 +228,13 @@ export class OpenAICompatibleProvider implements LLMProvider {
 
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      const error = new LLMError(
-        `${this.name} returned ${res.status}: ${text.slice(0, 300)}`,
+      const error: RateLimitedError = new LLMError(
+        `${this.name} (${model}) returned ${res.status}: ${text.slice(0, 300)}`,
         res.status,
         RETRYABLE_STATUS.has(res.status),
       );
-      const retryAfter = Number(res.headers.get("retry-after"));
-      if (Number.isFinite(retryAfter) && retryAfter > 0) {
-        (error as LLMError & { retryAfterMs?: number }).retryAfterMs = retryAfter * 1000;
-      }
+      error.retryAfterMs =
+        parseDurationMs(res.headers.get("retry-after")) ?? parseDurationMs(res.headers.get("x-ratelimit-reset-tokens"));
       throw error;
     }
 
@@ -191,6 +251,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
         promptTokens: json.usage?.prompt_tokens ?? 0,
         completionTokens: json.usage?.completion_tokens ?? 0,
       },
+      model,
     };
   }
 }
@@ -225,6 +286,10 @@ export class FallbackProvider implements LLMProvider {
 }
 
 export const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
+/** Used first by the planner and reviewer, so the coder keeps the big model's token budget. */
+export const DEFAULT_GROQ_FAST_MODEL = "openai/gpt-oss-20b";
+/** Tried in order when a model hits its per-model rate limit. All support strict structured outputs. */
+export const DEFAULT_GROQ_FALLBACKS = ["openai/gpt-oss-20b", "qwen/qwen3.8-27b"];
 export const DEFAULT_OPENROUTER_MODEL = "openai/gpt-oss-120b";
 
 export function hasProviderKey(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -242,12 +307,19 @@ export async function createProviderFromEnv(
   }
   const chain: LLMProvider[] = [];
   if (env.GROQ_API_KEY) {
+    const primary = env.GROQ_MODEL || DEFAULT_GROQ_MODEL;
+    const extra = (env.GROQ_FALLBACK_MODELS ?? DEFAULT_GROQ_FALLBACKS.join(","))
+      .split(",")
+      .map((m) => m.trim())
+      .filter(Boolean);
     chain.push(
       new OpenAICompatibleProvider({
         name: "groq",
         baseUrl: "https://api.groq.com/openai/v1",
         apiKey: env.GROQ_API_KEY,
-        model: env.GROQ_MODEL || DEFAULT_GROQ_MODEL,
+        models: [...new Set([primary, ...extra])],
+        fastModel: env.GROQ_FAST_MODEL || DEFAULT_GROQ_FAST_MODEL,
+        reasoningEffort: (env.GROQ_REASONING_EFFORT as "low" | "medium" | "high") || "low",
       }),
     );
   }
@@ -257,7 +329,7 @@ export async function createProviderFromEnv(
         name: "openrouter",
         baseUrl: "https://openrouter.ai/api/v1",
         apiKey: env.OPENROUTER_API_KEY,
-        model: env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL,
+        models: [env.OPENROUTER_MODEL || DEFAULT_OPENROUTER_MODEL],
         extraHeaders: { "X-Title": "ShipIt" },
       }),
     );

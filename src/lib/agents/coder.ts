@@ -25,7 +25,7 @@ export async function runCoder(ctx: AgentContext, plan: Plan): Promise<CodeOutpu
     jsonSchema: CodeJsonSchema as unknown as Record<string, unknown>,
     zod: CodeSchema,
     temperature: 0.2,
-    maxTokens: 16_000,
+    maxTokens: 12_000,
   });
 }
 
@@ -53,6 +53,6 @@ Fix every problem above without breaking anything else. Return all three complet
     jsonSchema: CodeJsonSchema as unknown as Record<string, unknown>,
     zod: CodeSchema,
     temperature: 0.1,
-    maxTokens: 16_000,
+    maxTokens: 12_000,
   });
 }
