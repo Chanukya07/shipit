@@ -1,5 +1,5 @@
+import type { Message } from "../llm";
 import {
-  CodeJsonSchema,
   CodeSchema,
   EditsJsonSchema,
   EditsSchema,
@@ -9,7 +9,7 @@ import {
   type Issue,
   type Plan,
 } from "../schemas";
-import { generateObject, type AgentContext } from "./base";
+import { callModel, generateObject, type AgentContext } from "./base";
 
 const RULES = `Hard rules:
 - Use the exact element ids from the spec's uiElements.
@@ -36,16 +36,51 @@ ${RULES}`;
 
 const specBlock = (plan: Plan) => `SPEC\n${JSON.stringify(plan)}`;
 
+const FORMAT = `Output format (plain text, not JSON, no markdown fences):
+=== index.html ===
+...full file...
+=== style.css ===
+...full file...
+=== app.js ===
+...full file...
+=== notes ===
+One sentence on how it works.`;
+
+/** Parses the "=== path ===" blocks the coder writes. Plain text avoids JSON escaping failures and tokens. */
+export function parseFileBlocks(text: string): CodeOutput | string {
+  const parts = text.split(/^===\s*([\w.]+)\s*===\s*$/m);
+  const blocks = new Map<string, string>();
+  for (let i = 1; i < parts.length; i += 2) {
+    blocks.set(parts[i].trim(), parts[i + 1].replace(/^\n+/, "").replace(/^```\w*\n|\n```\s*$/g, "").trimEnd() + "\n");
+  }
+  const candidate = {
+    files: (["index.html", "style.css", "app.js"] as const).map((path) => ({ path, content: blocks.get(path) ?? "" })),
+    notes: (blocks.get("notes") ?? "").trim(),
+  };
+  const missing = candidate.files.filter((f) => !f.content.trim()).map((f) => f.path);
+  if (missing.length) return `missing or empty: ${missing.join(", ")} (the answer may have been cut off)`;
+  const result = CodeSchema.safeParse(candidate);
+  return result.success ? result.data : result.error.issues.map((i) => i.message).join("; ");
+}
+
 export async function runCoder(ctx: AgentContext, plan: Plan): Promise<CodeOutput> {
-  return generateObject(ctx, "coder", {
-    system: SYSTEM,
-    user: `${specBlock(plan)}\n\nWrite the three files now.`,
-    schemaName: "code",
-    jsonSchema: CodeJsonSchema as unknown as Record<string, unknown>,
-    zod: CodeSchema,
-    temperature: 0.2,
-    maxTokens: 7_000,
-  });
+  const messages: Message[] = [
+    { role: "system", content: `${SYSTEM}\n\n${FORMAT}` },
+    { role: "user", content: `${specBlock(plan)}\n\nWrite the three files now.` },
+  ];
+  let problem = "";
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    const res = await callModel(ctx, "coder", { messages, temperature: 0.2, maxTokens: 7_000 });
+    const parsed = parseFileBlocks(res.content ?? "");
+    if (typeof parsed !== "string") return parsed;
+    problem = parsed;
+    if (attempt === 1) {
+      ctx.emit({ type: "retry", agent: "coder", reason: `Output incomplete (${problem.slice(0, 120)}). Asking for a more compact version.` });
+      messages.splice(2);
+      messages.push({ role: "user", content: `Your previous answer was unusable: ${problem}. Write all three files again, more compactly, in the exact format.` });
+    }
+  }
+  throw new Error(`coder produced unusable output after 2 tries: ${problem}`);
 }
 
 export interface EditResult {

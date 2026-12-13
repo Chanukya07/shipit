@@ -1,5 +1,5 @@
 import type { z } from "zod";
-import type { ChatRequest, ChatResponse, LLMProvider, Message } from "../llm";
+import { LLMError, type ChatRequest, type ChatResponse, type LLMProvider, type Message } from "../llm";
 import type { AgentName, AgentUsage, EventInput } from "../events";
 
 export interface AgentContext {
@@ -68,18 +68,25 @@ export async function generateObject<T>(
   const attempts = opts.validationAttempts ?? 2;
   let lastError = "";
   for (let i = 1; i <= attempts; i++) {
-    const res = await callModel(ctx, agent, {
-      messages,
-      responseSchema: { name: opts.schemaName, schema: opts.jsonSchema },
-      temperature: opts.temperature,
-      maxTokens: opts.maxTokens,
-    });
-    const raw = res.content ?? "";
+    let raw = "";
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
+      const res = await callModel(ctx, agent, {
+        messages,
+        responseSchema: { name: opts.schemaName, schema: opts.jsonSchema },
+        temperature: opts.temperature,
+        maxTokens: opts.maxTokens,
+      });
+      raw = res.content ?? "";
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        lastError = `Output was not valid JSON: ${(err as Error).message}`;
+      }
     } catch (err) {
-      lastError = `Output was not valid JSON: ${(err as Error).message}`;
+      // Groq rejects a generation that breaks the schema (json_validate_failed); that's worth another try.
+      if (!(err instanceof LLMError && err.status === 400 && /json_validate_failed|Failed to generate JSON/i.test(err.message))) throw err;
+      lastError = "the model's JSON did not match the schema";
     }
     if (parsed !== undefined) {
       const result = opts.zod.safeParse(parsed);

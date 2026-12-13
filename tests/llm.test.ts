@@ -131,3 +131,15 @@ describe("applyEdits", () => {
     expect(r.failed).toEqual([{ path: "app.js", find: "nope" }]);
   });
 });
+
+describe("parseFileBlocks", () => {
+  it("reads the coder's plain-text file blocks", async () => {
+    const { parseFileBlocks } = await import("@/lib/agents/coder");
+    const out = parseFileBlocks("=== index.html ===\n<p>hi</p>\n=== style.css ===\np{}\n=== app.js ===\n```js\nlet a = 1;\n```\n=== notes ===\nok\n");
+    expect(typeof out).not.toBe("string");
+    if (typeof out === "string") return;
+    expect(out.files.map((f) => f.content)).toEqual(["<p>hi</p>\n", "p{}\n", "let a = 1;\n"]);
+    expect(out.notes).toBe("ok");
+    expect(parseFileBlocks("=== index.html ===\n<p>hi</p>")).toMatch(/missing/);
+  });
+});

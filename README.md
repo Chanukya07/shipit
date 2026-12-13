@@ -14,7 +14,7 @@
 | --- | --- |
 | **Agent orchestration** | Planner → Coder → Reviewer loop with a bounded self-correction cycle ([`orchestrator.ts`](src/lib/orchestrator.ts)) |
 | **Tool use** | The Reviewer calls `run_static_checks`, `read_file`, `search_code`, `list_files` and must finish with `submit_review` ([`reviewer.ts`](src/lib/agents/reviewer.ts)) |
-| **Structured outputs** | Strict JSON-Schema outputs for plan and code, re-validated with Zod; invalid output is fed back to the model for one repair try ([`base.ts`](src/lib/agents/base.ts)) |
+| **Structured outputs** | Strict JSON-Schema outputs for the plan and fix edits, re-validated with Zod, with one repair try ([`base.ts`](src/lib/agents/base.ts)). Whole files come back as plain-text blocks, which avoids JSON-escaping failures on large HTML and JS ([`coder.ts`](src/lib/agents/coder.ts)) |
 | **Grounding LLM judgment in facts** | Deterministic static checks (JS parsed with Acorn, DOM-id contract, linked assets) always override an optimistic LLM verdict ([`checks.ts`](src/lib/checks.ts)) |
 | **Reliability** | Rate-limit-aware model rotation (a 429 on one model switches to the next at once), backoff that honours `Retry-After` and Groq's token-reset headers, provider fallback (Groq → OpenRouter), per-step limits, cancellation |
 | **Streaming UX** | NDJSON event stream from a Node route handler, rendered as a live agent timeline |

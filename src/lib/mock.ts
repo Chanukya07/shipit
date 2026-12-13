@@ -103,7 +103,8 @@ export class MockProvider implements LLMProvider {
         return { content: JSON.stringify(edits), toolCalls: [], usage };
       }
       const out = this.coderCalls === 1 ? code(buggyJs, "First draft.") : code(goodJs, "Fixed the reset button id.");
-      return { content: JSON.stringify(out), toolCalls: [], usage };
+      const text = out.files.map((f) => `=== ${f.path} ===\n${f.content}`).join("\n") + `\n=== notes ===\n${out.notes}\n`;
+      return { content: text, toolCalls: [], usage };
     }
     // Reviewer: a tool-call conversation. Step 1 runs checks, step 2 submits a verdict.
     this.reviewerCalls++;
