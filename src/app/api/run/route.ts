@@ -50,6 +50,7 @@ export async function POST(req: Request) {
     );
   }
 
+  const started = Date.now();
   const encoder = new TextEncoder();
   const abort = new AbortController();
   req.signal.addEventListener("abort", () => abort.abort());
@@ -66,6 +67,8 @@ export async function POST(req: Request) {
       try {
         await runPipeline({
           idea: body.idea,
+          // Leave headroom under maxDuration so the stream ends cleanly.
+          deadline: started + (maxDuration - 25) * 1000,
           provider,
           emit: send,
           signal: abort.signal,
@@ -76,6 +79,7 @@ export async function POST(req: Request) {
           },
         });
       } catch (err) {
+        console.error("[run] failed:", (err as Error).message);
         send({ type: "error", message: friendlyError(err as Error), at: Date.now() });
       } finally {
         controller.close();
@@ -99,8 +103,11 @@ export async function POST(req: Request) {
 function friendlyError(err: Error): string {
   const msg = err.message || "Unknown error";
   if (/\b401\b|invalid api key|invalid_api_key/i.test(msg)) return "The LLM provider rejected the API key. Check GROQ_API_KEY in Vercel.";
-  if (/\b429\b|rate limit/i.test(msg)) {
-    return "Groq's free tier allows about 8,000 tokens per minute per model, and this run used them all up. Wait a minute and try again.";
+  if (/daily token limit|per day/i.test(msg)) {
+    return "This demo has used today's free Groq tokens on every model. They refill over the day; try again later.";
+  }
+  if (/\b(429|413)\b|rate limit/i.test(msg)) {
+    return "Groq's free tier allows 8,000 tokens per minute per model and this run couldn't get enough in time. Wait a minute and try again.";
   }
   return msg.slice(0, 300);
 }

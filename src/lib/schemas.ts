@@ -112,6 +112,50 @@ export const CodeJsonSchema = {
   },
 } as const;
 
+// ---------- Coder fix (search/replace edits) ----------
+
+/**
+ * Fix passes return targeted edits instead of all three files again. Resending
+ * every file costs more tokens than Groq's free tier allows in a minute.
+ */
+export const EditsSchema = z.object({
+  edits: z
+    .array(
+      z.object({
+        path: z.enum(FILE_PATHS),
+        find: z.string(),
+        replace: z.string().max(MAX_FILE_BYTES),
+      }),
+    )
+    .min(1)
+    .max(20),
+  notes: z.string(),
+});
+export type EditsOutput = z.infer<typeof EditsSchema>;
+
+export const EditsJsonSchema = {
+  type: "object",
+  additionalProperties: false,
+  required: ["edits", "notes"],
+  properties: {
+    edits: {
+      type: "array",
+      description: "Search/replace edits. Each find must be copied exactly from the current file and be unique in it. An empty find appends replace to the end of the file.",
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["path", "find", "replace"],
+        properties: {
+          path: { type: "string", enum: [...FILE_PATHS] },
+          find: { type: "string", description: "Exact text from the current file (a few whole lines). Empty string = append." },
+          replace: { type: "string", description: "The new text that takes its place." },
+        },
+      },
+    },
+    notes: { type: "string", description: "One sentence on what was fixed." },
+  },
+} as const;
+
 // ---------- Reviewer ----------
 
 export const ReviewSchema = z.object({

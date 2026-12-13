@@ -95,6 +95,13 @@ export class MockProvider implements LLMProvider {
     if (req.agent === "planner") return { content: JSON.stringify(plan), toolCalls: [], usage };
     if (req.agent === "coder") {
       this.coderCalls++;
+      if (req.responseSchema?.name === "edits") {
+        const edits = {
+          edits: [{ path: "app.js", find: 'getElementById("reset-btn")', replace: 'getElementById("reset-button")' }],
+          notes: "Fixed the reset button id.",
+        };
+        return { content: JSON.stringify(edits), toolCalls: [], usage };
+      }
       const out = this.coderCalls === 1 ? code(buggyJs, "First draft.") : code(goodJs, "Fixed the reset button id.");
       return { content: JSON.stringify(out), toolCalls: [], usage };
     }

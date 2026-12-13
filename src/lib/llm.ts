@@ -44,6 +44,8 @@ export interface ChatRequest {
   onRetry?: (info: { attempt: number; delayMs: number; error: Error }) => void;
   /** Called when a rate-limited model is swapped for the next one. */
   onModelSwitch?: (info: { from: string; to: string }) => void;
+  /** Epoch ms after which the call gives up rather than waiting for rate limits. */
+  deadline?: number;
 }
 
 export interface Usage {
@@ -113,13 +115,20 @@ interface OpenAICompatibleConfig {
   name: string;
   baseUrl: string;
   apiKey: string;
-  /** Model rotation order. On a rate limit (429) the next model is tried at once. */
+  /** Model rotation order. When one model is out of tokens, the next is tried. */
   models: string[];
   /** Model used first for light work (planning, reviewing). Defaults to the second model. */
   fastModel?: string;
   extraHeaders?: Record<string, string>;
   /** Groq gpt-oss models accept reasoning_effort; lower effort = fewer tokens per minute. */
   reasoningEffort?: "low" | "medium" | "high";
+  /**
+   * Tokens per minute each model allows (Groq free tier: 8,000). Groq rejects a request whose
+   * prompt + max_completion_tokens exceeds it, so completions are capped to fit.
+   */
+  tokensPerMinute?: number;
+  /** Shared rate-limit state. Defaults to one per process, so later runs know what earlier runs used. */
+  budget?: TokenBudget;
 }
 
 /** Parses Groq-style durations such as "7.66s", "1m2.5s" or "250ms". */
@@ -139,14 +148,106 @@ export function parseDurationMs(value: string | null): number | undefined {
 
 type RateLimitedError = LLMError & { retryAfterMs?: number };
 
+/** Rough token count (about 3.5 characters per token) for budgeting before a request is sent. */
+export function estimateTokens(req: Pick<ChatRequest, "messages" | "tools" | "responseSchema">): number {
+  let chars = 0;
+  for (const m of req.messages) {
+    chars += (m.content?.length ?? 0) + 12;
+    if (m.tool_calls) chars += JSON.stringify(m.tool_calls).length;
+  }
+  if (req.tools?.length) chars += JSON.stringify(req.tools).length;
+  if (req.responseSchema) chars += JSON.stringify(req.responseSchema.schema).length;
+  return Math.ceil(chars / 3.5);
+}
+
+interface ModelState {
+  /** Tokens left in the current minute when last observed. */
+  remaining?: number;
+  observedAt?: number;
+  /** Don't call this model before this time (after a 429). */
+  blockedUntil?: number;
+  daily?: boolean;
+  /** The model doesn't exist or can't serve this request; skip it for good. */
+  broken?: boolean;
+}
+
+/**
+ * Tracks each model's token-per-minute budget from Groq's x-ratelimit-* headers,
+ * so calls wait for tokens to refill instead of running into 429s.
+ */
+export class TokenBudget {
+  private readonly state = new Map<string, ModelState>();
+
+  get(model: string): ModelState {
+    let s = this.state.get(model);
+    if (!s) this.state.set(model, (s = {}));
+    return s;
+  }
+
+  observe(model: string, headers: Headers, now = Date.now()) {
+    const remaining = Number(headers.get("x-ratelimit-remaining-tokens"));
+    if (headers.get("x-ratelimit-remaining-tokens") !== null && Number.isFinite(remaining)) {
+      const s = this.get(model);
+      s.remaining = remaining;
+      s.observedAt = now;
+    }
+  }
+
+  block(model: string, ms: number, daily: boolean, now = Date.now()) {
+    const s = this.get(model);
+    s.blockedUntil = now + ms;
+    s.daily = daily;
+    s.remaining = 0;
+    s.observedAt = now;
+  }
+
+  markBroken(model: string) {
+    this.get(model).broken = true;
+  }
+
+  /** How long to wait before `need` tokens are available on this model (0 = go now). */
+  waitMs(model: string, need: number, tpm: number, now = Date.now()): number {
+    const s = this.get(model);
+    if (s.broken) return Infinity;
+    let wait = 0;
+    if (s.blockedUntil && s.blockedUntil > now) wait = s.blockedUntil - now;
+    if (s.remaining !== undefined && s.observedAt !== undefined && !s.daily) {
+      const from = Math.max(now + wait, s.observedAt);
+      // Groq refills the per-minute bucket continuously.
+      const refilled = Math.min(tpm, s.remaining + ((from - s.observedAt) * tpm) / 60_000);
+      if (refilled < need) wait = from - now + Math.ceil(((need - refilled) * 60_000) / tpm);
+    }
+    return wait;
+  }
+
+  isDaily(model: string, now = Date.now()) {
+    const s = this.get(model);
+    return Boolean(s.daily && s.blockedUntil && s.blockedUntil > now);
+  }
+}
+
+const sharedBudgets = new Map<string, TokenBudget>();
+function sharedBudget(name: string) {
+  let b = sharedBudgets.get(name);
+  if (!b) sharedBudgets.set(name, (b = new TokenBudget()));
+  return b;
+}
+
+const MODEL_GONE = /model_not_found|model_decommissioned|does not exist|decommissioned|not supported|unknown model|do not have access/i;
+const DAILY = /per day|\b(TPD|RPD)\b/;
+
 export class OpenAICompatibleProvider implements LLMProvider {
   readonly name: string;
   readonly model: string;
+  private readonly budget: TokenBudget;
+  private readonly tpm: number;
 
   constructor(private readonly cfg: OpenAICompatibleConfig) {
     if (!cfg.models.length) throw new Error("at least one model is required");
     this.name = cfg.name;
     this.model = cfg.models[0];
+    this.budget = cfg.budget ?? sharedBudget(cfg.name);
+    this.tpm = cfg.tokensPerMinute ?? Infinity;
   }
 
   /** Strong model first for code, fast model first for planning and review; the rest follow as fallbacks. */
@@ -155,42 +256,93 @@ export class OpenAICompatibleProvider implements LLMProvider {
     return [first, ...this.cfg.models.filter((m) => m !== first)];
   }
 
-  chat(req: ChatRequest): Promise<ChatResponse> {
-    // Rate limits on free tiers are per model, so rotate models before waiting.
-    return withRetry(
-      async () => {
-        const order = this.modelOrder(Boolean(req.fast));
-        let shortestWait: number | undefined;
-        let lastError: LLMError | undefined;
-        for (let i = 0; i < order.length; i++) {
-          try {
-            return await this.chatOnce(req, order[i]);
-          } catch (err) {
-            if (!(err instanceof LLMError) || err.status !== 429) throw err;
-            lastError = err;
-            const wait = (err as RateLimitedError).retryAfterMs;
-            if (wait !== undefined) shortestWait = Math.min(shortestWait ?? Infinity, wait);
-            if (order[i + 1]) req.onModelSwitch?.({ from: order[i], to: order[i + 1] });
-          }
-        }
-        const error: RateLimitedError = new LLMError(
-          `rate limited on every model (${order.join(", ")}): ${lastError?.message ?? ""}`,
-          429,
-          true,
-        );
-        error.retryAfterMs = shortestWait;
-        throw error;
-      },
-      { onRetry: req.onRetry, attempts: 5, maxDelayMs: 45_000 },
-    );
+  /** Caps the completion so prompt + completion fits the per-minute limit. */
+  private completionBudget(promptTokens: number, wanted: number): number {
+    if (!Number.isFinite(this.tpm)) return wanted;
+    return Math.max(512, Math.min(wanted, this.tpm - promptTokens - 200));
   }
 
-  private async chatOnce(req: ChatRequest, model: string): Promise<ChatResponse> {
+  async chat(req: ChatRequest): Promise<ChatResponse> {
+    const order = this.modelOrder(Boolean(req.fast));
+    const deadline = req.deadline ?? Infinity;
+    const prompt = estimateTokens(req);
+    let maxTokens = this.completionBudget(prompt, req.maxTokens ?? 8192);
+    let last: string | undefined;
+    let lastError: LLMError | undefined;
+    let waits = 0;
+    let transient = 0;
+
+    for (let round = 0; round < 20; round++) {
+      const need = prompt + maxTokens;
+      const now = Date.now();
+      const waitsByModel = order.map((m) => this.budget.waitMs(m, need, this.tpm, now));
+      const shortest = Math.min(...waitsByModel);
+
+      if (shortest === Infinity) {
+        throw lastError ?? new LLMError(`${this.name}: no usable model (${order.join(", ")})`, 400, false);
+      }
+      if (shortest > 0) {
+        const daily = order.every((m) => this.budget.isDaily(m, now) || this.budget.get(m).broken);
+        if (daily) {
+          throw new LLMError(
+            `${this.name}: daily token limit reached on every model (${order.join(", ")}). It resets in about ${Math.ceil(shortest / 60_000)} min.`,
+            429,
+            false,
+          );
+        }
+        if (now + shortest > deadline) {
+          throw new LLMError(`${this.name}: rate limited and out of time (needs ${Math.ceil(shortest / 1000)}s more)`, 429, false);
+        }
+        waits++;
+        req.onRetry?.({
+          attempt: waits,
+          delayMs: shortest,
+          error: new LLMError(`429 rate limit: waiting for tokens to refill`, 429, true),
+        });
+        await sleep(shortest + 150);
+        continue;
+      }
+
+      const model = order[waitsByModel.indexOf(0)];
+      if (last && model !== last) req.onModelSwitch?.({ from: last, to: model });
+      last = model;
+      try {
+        return await this.chatOnce(req, model, maxTokens);
+      } catch (err) {
+        if (!(err instanceof LLMError)) throw err;
+        lastError = err;
+        const retryAfter = (err as RateLimitedError).retryAfterMs;
+        if (err.status === 429) {
+          const daily = DAILY.test(err.message);
+          this.budget.block(model, retryAfter ?? (daily ? 3_600_000 : 10_000), daily);
+          continue;
+        }
+        if (err.status === 413) {
+          // Too large for the per-minute limit: ask for a shorter completion.
+          if (maxTokens <= 512) throw err;
+          maxTokens = Math.max(512, Math.floor(maxTokens * 0.6));
+          continue;
+        }
+        if ((err.status === 400 || err.status === 404) && MODEL_GONE.test(err.message)) {
+          this.budget.markBroken(model);
+          continue;
+        }
+        if (!err.retryable || ++transient > 3) throw err;
+        const delayMs = Math.min(8000, 800 * 2 ** (transient - 1));
+        if (Date.now() + delayMs > deadline) throw err;
+        req.onRetry?.({ attempt: transient, delayMs, error: err });
+        await sleep(delayMs);
+      }
+    }
+    throw lastError ?? new LLMError(`${this.name}: gave up after repeated rate limits`, 429, false);
+  }
+
+  private async chatOnce(req: ChatRequest, model: string, maxTokens: number): Promise<ChatResponse> {
     const body: Record<string, unknown> = {
       model,
       messages: req.messages,
       temperature: req.temperature ?? 0.2,
-      max_completion_tokens: req.maxTokens ?? 8192,
+      max_completion_tokens: maxTokens,
     };
     if (this.cfg.reasoningEffort && model.startsWith("openai/gpt-oss")) {
       body.reasoning_effort = this.cfg.reasoningEffort;
@@ -226,23 +378,28 @@ export class OpenAICompatibleProvider implements LLMProvider {
       clearTimeout(timeout);
     }
 
+    this.budget.observe(model, res.headers);
     if (!res.ok) {
       const text = await res.text().catch(() => "");
       const error: RateLimitedError = new LLMError(
-        `${this.name} (${model}) returned ${res.status}: ${text.slice(0, 300)}`,
+        `${this.name} (${model}) returned ${res.status}: ${text.slice(0, 400)}`,
         res.status,
         RETRYABLE_STATUS.has(res.status),
       );
       error.retryAfterMs =
-        parseDurationMs(res.headers.get("retry-after")) ?? parseDurationMs(res.headers.get("x-ratelimit-reset-tokens"));
+        parseDurationMs(res.headers.get("retry-after")) ??
+        parseDurationMs(text.match(/try again in ([\dhms.]+)/i)?.[1] ?? null) ??
+        parseDurationMs(res.headers.get("x-ratelimit-reset-tokens"));
+      console.error(`[llm] ${error.message}`);
       throw error;
     }
 
     const json = (await res.json()) as {
-      choices?: { message?: { content?: string | null; tool_calls?: ToolCall[] } }[];
+      choices?: { message?: { content?: string | null; tool_calls?: ToolCall[] }; finish_reason?: string }[];
       usage?: { prompt_tokens?: number; completion_tokens?: number };
     };
-    const message = json.choices?.[0]?.message;
+    const choice = json.choices?.[0];
+    const message = choice?.message;
     if (!message) throw new LLMError(`${this.name} returned no choices`, undefined, true);
     return {
       content: message.content ?? null,
@@ -320,6 +477,7 @@ export async function createProviderFromEnv(
         models: [...new Set([primary, ...extra])],
         fastModel: env.GROQ_FAST_MODEL || DEFAULT_GROQ_FAST_MODEL,
         reasoningEffort: (env.GROQ_REASONING_EFFORT as "low" | "medium" | "high") || "low",
+        tokensPerMinute: Number(env.GROQ_TPM_LIMIT) || 8000,
       }),
     );
   }

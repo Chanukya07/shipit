@@ -55,7 +55,7 @@ The **UI contract** is the key idea: the Planner commits to element ids, and the
 1. Coder writes the files.
 2. Static checks run (no code execution).
 3. Reviewer inspects with tools and submits a verdict.
-4. If there are blockers, only the blockers go back to the Coder, which rewrites all three files. Up to 3 attempts.
+4. If there are blockers, only the blockers go back to the Coder, which answers with search/replace edits to the current files (whitespace-tolerant matching, one retry for edits that miss). Up to 3 attempts.
 5. In the browser, the preview reports uncaught runtime errors. One click sends them back to the Coder for a repair pass.
 
 ## Eval results
@@ -94,6 +94,7 @@ npm run eval -- --mock   # check the harness itself offline
 | `GROQ_FAST_MODEL` | no | Planner and reviewer model. Defaults to `openai/gpt-oss-20b` |
 | `GROQ_FALLBACK_MODELS` | no | Comma-separated models to switch to on a rate limit. Defaults to `openai/gpt-oss-20b,qwen/qwen3.8-27b` |
 | `GROQ_REASONING_EFFORT` | no | `low` (default), `medium` or `high` for gpt-oss models |
+| `GROQ_TPM_LIMIT` | no | Tokens per minute per model (default `8000`, Groq's free tier). Raise it on a paid tier |
 | `OPENROUTER_API_KEY` / `OPENROUTER_MODEL` | no | Fallback provider if Groq is missing or keeps failing |
 | `VERCEL_TOKEN` / `VERCEL_TEAM_ID` | no | Shows a "Deploy to Vercel" button for generated apps |
 | `SHIPIT_MOCK` | no | `1` = offline scripted LLM for development |
@@ -112,7 +113,7 @@ Without any key the site still deploys and shows a friendly "add `GROQ_API_KEY`"
 - **No server-side execution of generated code.** The public server only parses code (Acorn). Execution happens in a sandboxed iframe (`allow-scripts`, no same-origin) or, for evals, in jsdom on your own machine.
 - **LLM verdicts are checked, not trusted.** A failing blocker check always overrides the Reviewer.
 - **Fetch, not SDKs.** Groq and OpenRouter share the OpenAI wire format, so one 150-line client handles both, with retries and fallback.
-- **Built for free-tier limits.** Groq's free tier allows about 8K tokens per minute per model. The planner and reviewer use a small model so the coder keeps the big model's budget, the reviewer reads only the files it needs, and a rate-limited model is swapped for another before the run waits.
+- **Built for free-tier limits.** Groq's free tier allows 8K tokens per minute per model, and Groq rejects any request whose prompt plus `max_completion_tokens` is bigger than that. So the client estimates each prompt, caps the completion to fit, and paces calls from Groq's `x-ratelimit-remaining-tokens` header: it uses whichever model has tokens now and waits for the refill only when none does ([`llm.ts`](src/lib/llm.ts)). The reviewer gets the static check results and the code up front, so most reviews take one call. Fix rounds send search/replace edits instead of three whole files. If tokens still run out, the reviewer falls back to the static checks and a fix round is skipped, so a run ends with the best version instead of an error.
 - **In-memory rate limiting.** Per serverless instance, zero infrastructure. Swap in Redis/Upstash for strict global limits.
 
 ## Project layout

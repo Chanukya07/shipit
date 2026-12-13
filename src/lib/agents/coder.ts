@@ -1,5 +1,21 @@
-import { CodeJsonSchema, CodeSchema, type CodeOutput, type GeneratedFile, type Issue, type Plan } from "../schemas";
+import {
+  CodeJsonSchema,
+  CodeSchema,
+  EditsJsonSchema,
+  EditsSchema,
+  type CodeOutput,
+  type EditsOutput,
+  type GeneratedFile,
+  type Issue,
+  type Plan,
+} from "../schemas";
 import { generateObject, type AgentContext } from "./base";
+
+const RULES = `Hard rules:
+- Use the exact element ids from the spec's uiElements.
+- Every id app.js looks up must exist in index.html (or be created by app.js before use).
+- No placeholders, TODOs or "rest of code" comments. Ship the whole thing.
+- Guard against empty input and keep the app from throwing at runtime.`;
 
 const SYSTEM = `You are the Coder in ShipIt, a team of AI agents that builds small web apps.
 Write a complete, working single-page app from the spec as exactly three files:
@@ -7,15 +23,18 @@ Write a complete, working single-page app from the spec as exactly three files:
   <link rel="stylesheet" href="style.css"> and app.js with <script src="app.js" defer></script>.
 - style.css: polished, modern, responsive styling. Good spacing, readable type, clear focus states.
 - app.js: vanilla JavaScript. No frameworks, no imports, no external URLs, no fetch calls.
+Keep it compact: clear code, no long comments, CSS under about 150 lines.
 
-Hard rules:
-- Use the exact element ids from the spec's uiElements.
-- Every id app.js looks up must exist in index.html (or be created by app.js before use).
-- No placeholders, TODOs or "rest of code" comments. Ship the whole thing.
-- Guard against empty input and keep the app from throwing at runtime.`;
+${RULES}`;
 
-const specBlock = (plan: Plan) => `SPEC
-${JSON.stringify(plan, null, 2)}`;
+const FIX_SYSTEM = `You are the Coder in ShipIt, fixing a small web app (index.html, style.css, app.js;
+vanilla JavaScript, no external URLs) that you wrote earlier.
+Return search/replace edits, not whole files. Each "find" must be copied exactly from the current
+file, a few whole lines long and unique in that file. Change only what the problems need.
+
+${RULES}`;
+
+const specBlock = (plan: Plan) => `SPEC\n${JSON.stringify(plan)}`;
 
 export async function runCoder(ctx: AgentContext, plan: Plan): Promise<CodeOutput> {
   return generateObject(ctx, "coder", {
@@ -25,34 +44,103 @@ export async function runCoder(ctx: AgentContext, plan: Plan): Promise<CodeOutpu
     jsonSchema: CodeJsonSchema as unknown as Record<string, unknown>,
     zod: CodeSchema,
     temperature: 0.2,
-    maxTokens: 12_000,
+    maxTokens: 7_000,
   });
 }
 
-/** Self-correction pass: rewrite the files to fix concrete issues found by checks and review. */
+export interface EditResult {
+  files: GeneratedFile[];
+  applied: number;
+  failed: { path: string; find: string }[];
+}
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+/** Applies search/replace edits. Falls back to a whitespace-insensitive match when the exact text isn't found. */
+export function applyEdits(files: GeneratedFile[], edits: EditsOutput["edits"]): EditResult {
+  const out = files.map((f) => ({ ...f }));
+  let applied = 0;
+  const failed: EditResult["failed"] = [];
+  for (const edit of edits) {
+    const file = out.find((f) => f.path === edit.path);
+    if (!file) {
+      failed.push({ path: edit.path, find: edit.find });
+      continue;
+    }
+    if (edit.find === "") {
+      file.content = `${file.content.trimEnd()}\n${edit.replace}\n`;
+      applied++;
+      continue;
+    }
+    if (file.content.includes(edit.find)) {
+      file.content = file.content.replace(edit.find, () => edit.replace);
+      applied++;
+      continue;
+    }
+    const loose = new RegExp(edit.find.trim().split(/\s+/).map(escapeRe).join("\\s+"));
+    if (edit.find.trim() && loose.test(file.content)) {
+      file.content = file.content.replace(loose, () => edit.replace);
+      applied++;
+      continue;
+    }
+    failed.push({ path: edit.path, find: edit.find });
+  }
+  return { files: out, applied, failed };
+}
+
+/**
+ * Self-correction pass: targeted edits for the concrete issues found by checks and review.
+ * Edits keep the request inside Groq's free-tier tokens per minute; whole files would not fit.
+ */
 export async function runCoderFix(
   ctx: AgentContext,
   plan: Plan,
   files: GeneratedFile[],
   issues: Issue[],
 ): Promise<CodeOutput> {
-  const current = files.map((f) => `--- ${f.path} ---\n${f.content}`).join("\n\n");
   const problems = issues.map((i, n) => `${n + 1}. [${i.severity}] ${i.file}: ${i.description}`).join("\n");
-  return generateObject(ctx, "coder", {
-    system: SYSTEM,
-    user: `${specBlock(plan)}
+  // style.css is only sent when a problem is about styling.
+  const needsCss = /style\.css|\bcss\b|styl/i.test(problems);
+  let current = files;
+  let note = "";
+
+  for (let round = 1; round <= 2; round++) {
+    const shown = current
+      .filter((f) => f.path !== "style.css" || needsCss)
+      .map((f) => `--- ${f.path} ---\n${f.content}`)
+      .join("\n\n");
+    const out = await generateObject(ctx, "coder", {
+      system: FIX_SYSTEM,
+      user: `${specBlock(plan)}
 
 CURRENT FILES
-${current}
+${shown}
 
 PROBLEMS TO FIX
 ${problems}
-
-Fix every problem above without breaking anything else. Return all three complete files.`,
-    schemaName: "code",
-    jsonSchema: CodeJsonSchema as unknown as Record<string, unknown>,
-    zod: CodeSchema,
-    temperature: 0.1,
-    maxTokens: 12_000,
-  });
+${note}
+Return the edits that fix every problem above without breaking anything else.`,
+      schemaName: "edits",
+      jsonSchema: EditsJsonSchema as unknown as Record<string, unknown>,
+      zod: EditsSchema,
+      temperature: 0.1,
+      maxTokens: 3_000,
+    });
+    const result = applyEdits(current, out.edits);
+    current = result.files;
+    if (!result.failed.length) return { files: current, notes: out.notes };
+    ctx.emit({
+      type: "retry",
+      agent: "coder",
+      reason: `${result.failed.length} of ${out.edits.length} edit(s) didn't match the current code${round === 1 ? "; asking for exact text" : ""}.`,
+    });
+    if (round === 1) {
+      note = `\nYour previous edits for these did not match any text (copy "find" exactly from CURRENT FILES):\n${result.failed
+        .map((f) => `- ${f.path}: ${JSON.stringify(f.find.slice(0, 200))}`)
+        .join("\n")}\n`;
+    } else {
+      return { files: current, notes: out.notes };
+    }
+  }
+  return { files: current, notes: "" };
 }

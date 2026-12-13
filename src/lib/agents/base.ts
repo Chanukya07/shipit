@@ -7,6 +7,8 @@ export interface AgentContext {
   emit: (event: EventInput) => void;
   usage: Record<string, AgentUsage>;
   signal?: AbortSignal;
+  /** Epoch ms by which the run must finish (the serverless time limit). */
+  deadline?: number;
 }
 
 /** Planning and reviewing run on the fast model; writing code gets the strongest one. */
@@ -15,21 +17,22 @@ const FAST_AGENTS = new Set<AgentName>(["planner", "reviewer"]);
 export async function callModel(
   ctx: AgentContext,
   agent: AgentName,
-  req: Omit<ChatRequest, "agent" | "onRetry" | "onModelSwitch" | "fast">,
+  req: Omit<ChatRequest, "agent" | "onRetry" | "onModelSwitch" | "fast" | "deadline">,
 ): Promise<ChatResponse> {
   if (ctx.signal?.aborted) throw new Error("Run cancelled");
   const res = await ctx.provider.chat({
     ...req,
     agent,
     fast: FAST_AGENTS.has(agent),
+    deadline: ctx.deadline,
     onModelSwitch: ({ from, to }) =>
-      ctx.emit({ type: "retry", agent, reason: `${from} hit its rate limit; switching to ${to}.` }),
+      ctx.emit({ type: "retry", agent, reason: `${from} is out of free-tier tokens for now; switching to ${to}.` }),
     onRetry: ({ attempt, delayMs, error }) =>
       ctx.emit({
         type: "retry",
         agent,
         reason: /\b429\b|rate limit/i.test(error.message)
-          ? `Free-tier token limit reached on every model. Waiting ${Math.ceil(delayMs / 1000)}s for it to reset (retry ${attempt}).`
+          ? `Pacing for Groq's free tier: waiting ${Math.ceil(delayMs / 1000)}s for tokens to refill.`
           : `Model call failed (${error.message.slice(0, 120)}). Retry ${attempt} in ${Math.ceil(delayMs / 1000)}s.`,
       }),
   });
@@ -85,10 +88,19 @@ export async function generateObject<T>(
     }
     if (i < attempts) {
       ctx.emit({ type: "retry", agent, reason: `Output failed validation (${lastError.slice(0, 160)}). Asking the model to fix it.` });
-      messages.push(
-        { role: "assistant", content: raw.slice(0, 20_000) },
-        { role: "user", content: `That output was invalid: ${lastError}\nReturn the complete, corrected JSON object only.` },
-      );
+      if (raw.length <= 4_000) {
+        messages.push(
+          { role: "assistant", content: raw },
+          { role: "user", content: `That output was invalid: ${lastError}\nReturn the complete, corrected JSON object only.` },
+        );
+      } else {
+        // Resending a long broken answer would blow the per-minute token budget; ask again, shorter.
+        messages.splice(2);
+        messages.push({
+          role: "user",
+          content: `Your previous answer was invalid (${lastError.slice(0, 200)}), probably because it ran too long. Answer again, more compactly.`,
+        });
+      }
     }
   }
   throw new Error(`${agent} produced invalid output after ${attempts} tries: ${lastError}`);

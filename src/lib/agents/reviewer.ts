@@ -10,20 +10,20 @@ import { callModel, type AgentContext } from "./base";
  */
 
 const SYSTEM = `You are the Reviewer in ShipIt, a team of AI agents that builds small web apps.
-Decide whether the generated app meets the spec. Use your tools to inspect the code; do not guess.
+Decide whether the generated app meets the spec. Base every verdict on the code, not on guesses.
 
-Process:
-1. Call run_static_checks first.
-2. Read only what you need: usually app.js and index.html. Skip style.css unless a criterion is about looks.
-   Prefer search_code for specific things; every file you read costs tokens on every later step.
-3. For each acceptance criterion, decide met/not met and cite evidence from the code.
-4. Finish by calling submit_review exactly once.
+You already have the static check results, index.html and app.js below. Usually that is enough:
+judge each acceptance criterion and call submit_review right away. Use read_file or search_code
+only for something you cannot see (style.css, or a part marked as cut). Tokens are scarce.
 
+For each acceptance criterion, decide met/not met and cite evidence from the code.
 Severity: "blocker" = the app breaks, a criterion is unmet, or a static check failed.
 "minor" = polish. Set passed=true only when every criterion is met and there are no blockers.
-Be strict but fair; don't invent problems.`;
+Be strict but fair; don't invent problems. Call submit_review exactly once.`;
 
-const MAX_STEPS = 6;
+const MAX_STEPS = 4;
+/** About 3,500 tokens of code in the first message keeps a review inside Groq's 8K tokens/minute. */
+const INLINE_CODE_CHARS = 12_000;
 
 export const reviewerTools: ToolDefinition[] = [
   {
@@ -96,7 +96,7 @@ export function executeReviewerTool(name: string, args: Record<string, unknown>,
         .split("\n")
         .map((line, i) => `${String(i + 1).padStart(4)}  ${line}`)
         .join("\n")
-        .slice(0, 40_000);
+        .slice(0, INLINE_CODE_CHARS);
     }
     case "search_code": {
       const query = String(args.query ?? "").toLowerCase();
@@ -132,20 +132,18 @@ export async function runReviewer(
   files: FileMap,
   checks: CheckResult[],
 ): Promise<Review> {
+  const checkText = checks.map((r) => `${r.passed ? "PASS" : "FAIL"} [${r.severity}] ${r.name}: ${r.details}`).join("\n");
   const messages: Message[] = [
     { role: "system", content: SYSTEM },
-    {
-      role: "user",
-      content: `SPEC\n${JSON.stringify(plan, null, 2)}\n\nThe coder produced: ${Object.keys(files).join(", ")}. Review it.`,
-    },
+    { role: "user", content: `SPEC\n${JSON.stringify(plan)}\n\nSTATIC CHECKS\n${checkText}\n\n${inlineCode(files)}` },
   ];
 
   for (let step = 1; step <= MAX_STEPS; step++) {
-    const res = await callModel(ctx, "reviewer", { messages, tools: reviewerTools, temperature: 0, maxTokens: 3000 });
+    const res = await callModel(ctx, "reviewer", { messages, tools: reviewerTools, temperature: 0, maxTokens: 2000 });
     messages.push({ role: "assistant", content: res.content, tool_calls: res.toolCalls.length ? res.toolCalls : undefined });
 
     if (!res.toolCalls.length) {
-      messages.push({ role: "user", content: "Use the tools, then finish by calling submit_review." });
+      messages.push({ role: "user", content: "Finish now by calling submit_review." });
       continue;
     }
 
@@ -188,6 +186,16 @@ export async function runReviewer(
   // The agent ran out of steps: fall back to a verdict from the deterministic checks only.
   ctx.emit({ type: "log", agent: "reviewer", message: "Reviewer hit its step limit; using static checks as the verdict." });
   return reconcile({ passed: true, criteria: [], issues: [] }, checks);
+}
+
+/** index.html and app.js, cut to fit the token budget (app.js gets most of it). */
+function inlineCode(files: FileMap): string {
+  const html = files["index.html"] ?? "";
+  const htmlPart = html.slice(0, Math.min(html.length, 4_000));
+  const js = (files["app.js"] ?? "").slice(0, INLINE_CODE_CHARS - htmlPart.length);
+  const cut = (full: string, part: string, path: string) =>
+    part.length < full.length ? `\n[cut at ${part.length} of ${full.length} chars; use read_file("${path}") or search_code for the rest]` : "";
+  return `--- index.html ---\n${htmlPart}${cut(html, htmlPart, "index.html")}\n\n--- app.js ---\n${js}${cut(files["app.js"] ?? "", js, "app.js")}`;
 }
 
 /** A failing blocker check always overrides an optimistic LLM verdict. */

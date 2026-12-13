@@ -1,10 +1,10 @@
 import { runCoder, runCoderFix } from "./agents/coder";
 import { runPlanner } from "./agents/planner";
-import { runReviewer } from "./agents/reviewer";
+import { reconcile, runReviewer } from "./agents/reviewer";
 import type { AgentContext } from "./agents/base";
 import { blockingFailures, runStaticChecks, toFileMap } from "./checks";
 import type { AgentName, AgentUsage, Emit, EventInput, RunResult } from "./events";
-import type { LLMProvider } from "./llm";
+import { LLMError, type LLMProvider } from "./llm";
 import type { CheckResult, GeneratedFile, Issue, Plan, Review } from "./schemas";
 
 export const MAX_ATTEMPTS = 3;
@@ -17,7 +17,14 @@ export interface RunOptions {
   maxAttempts?: number;
   /** Skip planning and go straight to a fix pass (used for "fix runtime errors"). */
   repair?: { plan: Plan; files: GeneratedFile[]; issues: Issue[] };
+  /** Epoch ms by which the run must end (serverless time limit). */
+  deadline?: number;
 }
+
+/** A fix round needs time for a coder call and a review; don't start one without it. */
+const MIN_ROUND_MS = 75_000;
+
+const isRateLimit = (err: unknown) => err instanceof LLMError && (err.status === 429 || err.status === 413);
 
 /**
  * The orchestrator: Planner -> Coder -> (static checks + Reviewer) -> Coder fix -> ...
@@ -28,7 +35,7 @@ export async function runPipeline(opts: RunOptions): Promise<RunResult> {
   const runId = Math.random().toString(36).slice(2, 10);
   const usage: Record<string, AgentUsage> = {};
   const emit = (e: EventInput) => opts.emit({ ...e, at: Date.now() } as Parameters<Emit>[0]);
-  const ctx: AgentContext = { provider: opts.provider, emit, usage, signal: opts.signal };
+  const ctx: AgentContext = { provider: opts.provider, emit, usage, signal: opts.signal, deadline: opts.deadline };
   const maxAttempts = opts.maxAttempts ?? MAX_ATTEMPTS;
 
   const step = async <T>(agent: AgentName, attempt: number, start: string, fn: () => Promise<T>, end: (v: T) => string) => {
@@ -59,15 +66,28 @@ export async function runPipeline(opts: RunOptions): Promise<RunResult> {
   let attempt = 0;
 
   while (attempt < maxAttempts) {
-    attempt++;
     const fixing = files.length > 0;
-    const code = await step(
-      "coder",
-      attempt,
-      fixing ? `Fixing ${issues.length} problem(s)` : "Writing index.html, style.css and app.js",
-      () => (fixing ? runCoderFix(ctx, plan, files, issues) : runCoder(ctx, plan)),
-      (c) => `Wrote ${c.files.map((f) => `${f.path} (${f.content.split("\n").length} lines)`).join(", ")}`,
-    );
+    if (fixing && review && opts.deadline && opts.deadline - Date.now() < MIN_ROUND_MS) {
+      emit({ type: "log", agent: "orchestrator", message: "Not enough time left for another fix round; showing the best version." });
+      break;
+    }
+    attempt++;
+    let code;
+    try {
+      code = await step(
+        "coder",
+        attempt,
+        fixing ? `Fixing ${issues.length} problem(s)` : "Writing index.html, style.css and app.js",
+        () => (fixing ? runCoderFix(ctx, plan, files, issues) : runCoder(ctx, plan)),
+        (c) => `Wrote ${c.files.map((f) => `${f.path} (${f.content.split("\n").length} lines)`).join(", ")}`,
+      );
+    } catch (err) {
+      // A fix round that can't get tokens shouldn't throw away a working first version.
+      if (!(fixing && review && isRateLimit(err))) throw err;
+      attempt--;
+      emit({ type: "log", agent: "orchestrator", message: "Free-tier tokens ran out before the fix round; showing the best version so far." });
+      break;
+    }
     files = code.files;
     emit({ type: "files", attempt, files, notes: code.notes });
 
@@ -79,7 +99,16 @@ export async function runPipeline(opts: RunOptions): Promise<RunResult> {
       "reviewer",
       attempt,
       "Inspecting the code against the spec",
-      () => runReviewer(ctx, plan, fileMap, checks),
+      async () => {
+        try {
+          return await runReviewer(ctx, plan, fileMap, checks);
+        } catch (err) {
+          if (!isRateLimit(err)) throw err;
+          // Out of free-tier tokens: fall back to the deterministic checks instead of failing the run.
+          emit({ type: "log", agent: "reviewer", message: "Out of free-tier tokens; using the static checks as the verdict this round." });
+          return reconcile({ passed: true, criteria: [], issues: [] }, checks);
+        }
+      },
       (r) => (r.passed ? "Approved" : `Requested changes: ${r.issues.filter((i) => i.severity === "blocker").length} blocker(s)`),
     );
     emit({ type: "review", attempt, review });
