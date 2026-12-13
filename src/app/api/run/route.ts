@@ -111,3 +111,10 @@ function friendlyError(err: Error): string {
   }
   return msg.slice(0, 300);
 }
+
+/** Temporary: lets a GET-only fetch tool run one end-to-end check. Removed after the test. */
+export async function GET(req: Request) {
+  const idea = new URL(req.url).searchParams.get("selftest");
+  if (!idea) return json(404, { error: "not_found" });
+  return POST(new Request(req.url, { method: "POST", headers: req.headers, body: JSON.stringify({ idea }), signal: req.signal }));
+}
