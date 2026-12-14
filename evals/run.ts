@@ -90,6 +90,13 @@ async function main() {
       };
       rows.push(row);
       console.log(`${row.shipped ? "shipped" : "open issues"} · attempts ${row.attempts} · runtime ${row.runtimeOk ? "ok" : "errors"} · ${row.seconds.toFixed(1)}s`);
+      if (!runtime.ok) console.log(`    runtime errors: ${runtime.errors.join(" | ")}`);
+      if (runtime.missingPlannedIds.length) console.log(`    planned ids missing from the DOM: ${runtime.missingPlannedIds.join(", ")}`);
+      if (process.env.EVAL_DUMP && (!runtime.ok || runtime.missingPlannedIds.length)) {
+        for (const f of result.files.filter((f) => f.path !== "style.css")) {
+          console.log(`    --- ${f.path} ---\n${f.content.split("\n").map((l, i) => `    ${i + 1}: ${l}`).join("\n")}`);
+        }
+      }
     } catch (err) {
       rows.push({ id: b.id, idea: b.idea, shipped: false, firstTry: false, runtimeOk: false, contractOk: false, attempts: 0, seconds: (Date.now() - t0) / 1000, tokens: 0, error: (err as Error).message });
       console.log(`error: ${(err as Error).message.slice(0, 120)}`);
