@@ -63,7 +63,33 @@ The **UI contract** is the key idea: the Planner commits to element ids, and the
 The harness runs every benchmark in [`evals/benchmarks.json`](evals/benchmarks.json) through the full pipeline, then loads each generated app in jsdom and clicks every button.
 
 <!-- EVAL:START -->
-Not run yet. Run `npm run eval` with `GROQ_API_KEY` set; this section is rewritten with the results.
+Last run: 2026-12-14 · groq · `openai/gpt-oss-120b` · 8 benchmarks
+
+| Metric | Result |
+| --- | --- |
+| Shipped (reviewer approved, no blocking check) | 100% |
+| Approved on first attempt | 63% |
+| Fixed by the self-correction loop | 3 of 8 |
+| Runtime smoke test passed (jsdom, every button clicked) | 88% |
+| UI contract met (all planned ids rendered) | 75% |
+| Avg coder attempts | 1.38 |
+| Avg time per app | 30.4s |
+| Avg tokens per app | 8,171 |
+
+<details><summary>Per-benchmark results</summary>
+
+| Benchmark | Shipped | Attempts | Runtime | Time |
+| --- | --- | --- | --- | --- |
+| todo | ✅ | 1 | ✅ | 5.2s |
+| tip | ✅ | 1 | ✅ | 16.8s |
+| pomodoro | ✅ | 1 | ✅ | 21.9s |
+| units | ✅ | 2 | ✅ | 37.2s |
+| quiz | ✅ | 1 | ✅ | 30.5s |
+| tictactoe | ✅ | 2 | ✅ | 42.6s |
+| habits | ✅ | 2 | ✅ | 51.6s |
+| notes | ✅ | 1 | ❌ | 37.6s |
+
+</details>
 <!-- EVAL:END -->
 
 Metrics: **shipped** (reviewer approved and no blocking check failed), **first-try** (approved without self-correction), **runtime ok** (loads and survives a click on every button with no uncaught error), **UI contract** (every planned id is in the rendered DOM), plus attempts, latency and tokens per app.
