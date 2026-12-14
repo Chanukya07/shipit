@@ -143,3 +143,26 @@ describe("parseFileBlocks", () => {
     expect(parseFileBlocks("=== index.html ===\n<p>hi</p>")).toMatch(/missing/);
   });
 });
+
+describe("provider error handling", () => {
+  const p = () => new OpenAICompatibleProvider({ name: "groq", baseUrl: "https://x", apiKey: "k", models: ["a", "b"], budget: new TokenBudget() });
+
+  it("skips a model the organization has blocked (403)", async () => {
+    vi.stubGlobal("fetch", async (_u: string, init: RequestInit) => {
+      const { model } = bodyOf(init);
+      return model === "a"
+        ? new Response('{"error":{"code":"model_permission_blocked_org","message":"blocked at the organization level"}}', { status: 403 })
+        : ok(model);
+    });
+    expect((await p().chat({ agent: "coder", messages: [] })).model).toBe("b");
+  });
+
+  it("samples again after a malformed tool call", async () => {
+    let calls = 0;
+    vi.stubGlobal("fetch", async () =>
+      ++calls === 1 ? new Response('{"error":{"code":"tool_use_failed","message":"Failed to parse tool call arguments as JSON"}}', { status: 400 }) : ok("a"),
+    );
+    expect((await p().chat({ agent: "reviewer", messages: [] })).model).toBe("a");
+    expect(calls).toBe(2);
+  });
+});

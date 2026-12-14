@@ -25,6 +25,9 @@ export interface RunOptions {
 const MIN_ROUND_MS = 75_000;
 
 const isRateLimit = (err: unknown) => err instanceof LLMError && (err.status === 429 || err.status === 413);
+/** Errors a review can survive by falling back to the deterministic checks. */
+const isRecoverable = (err: unknown) =>
+  isRateLimit(err) || (err instanceof LLMError && err.status === 400 && /tool_use_failed|json_validate_failed|Failed to/i.test(err.message));
 
 /**
  * The orchestrator: Planner -> Coder -> (static checks + Reviewer) -> Coder fix -> ...
@@ -103,9 +106,15 @@ export async function runPipeline(opts: RunOptions): Promise<RunResult> {
         try {
           return await runReviewer(ctx, plan, fileMap, checks);
         } catch (err) {
-          if (!isRateLimit(err)) throw err;
-          // Out of free-tier tokens: fall back to the deterministic checks instead of failing the run.
-          emit({ type: "log", agent: "reviewer", message: "Out of free-tier tokens; using the static checks as the verdict this round." });
+          if (!isRecoverable(err)) throw err;
+          // Out of tokens or malformed tool calls: fall back to the deterministic checks instead of failing the run.
+          emit({
+            type: "log",
+            agent: "reviewer",
+            message: isRateLimit(err)
+              ? "Out of free-tier tokens; using the static checks as the verdict this round."
+              : "The reviewer's tool calls kept failing; using the static checks as the verdict this round.",
+          });
           return reconcile({ passed: true, criteria: [], issues: [] }, checks);
         }
       },

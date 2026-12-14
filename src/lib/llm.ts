@@ -233,7 +233,10 @@ function sharedBudget(name: string) {
   return b;
 }
 
-const MODEL_GONE = /model_not_found|model_decommissioned|does not exist|decommissioned|not supported|unknown model|do not have access/i;
+const MODEL_GONE =
+  /model_not_found|model_decommissioned|does not exist|decommissioned|not supported|unknown model|do not have access|model_permission|blocked at the organization/i;
+/** The model produced malformed JSON or tool arguments. Sampling again usually fixes it. */
+const BAD_GENERATION = /tool_use_failed|json_validate_failed|Failed to generate JSON|Failed to parse tool call/i;
 const DAILY = /per day|\b(TPD|RPD)\b/;
 
 export class OpenAICompatibleProvider implements LLMProvider {
@@ -271,6 +274,7 @@ export class OpenAICompatibleProvider implements LLMProvider {
     let lastError: LLMError | undefined;
     let waits = 0;
     let transient = 0;
+    let badGenerations = 0;
 
     for (let round = 0; round < 20; round++) {
       const need = prompt + maxTokens;
@@ -323,10 +327,11 @@ export class OpenAICompatibleProvider implements LLMProvider {
           maxTokens = Math.max(512, Math.floor(maxTokens * 0.6));
           continue;
         }
-        if ((err.status === 400 || err.status === 404) && MODEL_GONE.test(err.message)) {
+        if ((err.status === 400 || err.status === 403 || err.status === 404) && MODEL_GONE.test(err.message)) {
           this.budget.markBroken(model);
           continue;
         }
+        if (err.status === 400 && BAD_GENERATION.test(err.message) && ++badGenerations <= 2) continue;
         if (!err.retryable || ++transient > 3) throw err;
         const delayMs = Math.min(8000, 800 * 2 ** (transient - 1));
         if (Date.now() + delayMs > deadline) throw err;
