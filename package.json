@@ -10,8 +10,7 @@
     "start": "next start",
     "lint": "tsc --noEmit",
     "test": "vitest run",
-    "eval": "tsx evals/run.ts",
-    "vercel-build": "EVAL_DUMP=1 npm run eval && next build"
+    "eval": "tsx evals/run.ts"
   },
   "engines": {
     "node": ">=20"

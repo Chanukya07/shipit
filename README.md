@@ -68,26 +68,26 @@ Last run: 2026-12-14 · groq · `openai/gpt-oss-120b` · 8 benchmarks
 | Metric | Result |
 | --- | --- |
 | Shipped (reviewer approved, no blocking check) | 100% |
-| Approved on first attempt | 63% |
-| Fixed by the self-correction loop | 3 of 8 |
-| Runtime smoke test passed (jsdom, every button clicked) | 88% |
-| UI contract met (all planned ids rendered) | 75% |
-| Avg coder attempts | 1.38 |
-| Avg time per app | 30.4s |
-| Avg tokens per app | 8,171 |
+| Approved on first attempt | 100% |
+| Fixed by the self-correction loop | 0 of 8 |
+| Runtime smoke test passed (jsdom, every button clicked) | 100% |
+| UI contract met (all planned ids rendered) | 100% |
+| Avg coder attempts | 1.00 |
+| Avg time per app | 22.3s |
+| Avg tokens per app | 6,154 |
 
 <details><summary>Per-benchmark results</summary>
 
 | Benchmark | Shipped | Attempts | Runtime | Time |
 | --- | --- | --- | --- | --- |
 | todo | ✅ | 1 | ✅ | 5.2s |
-| tip | ✅ | 1 | ✅ | 16.8s |
-| pomodoro | ✅ | 1 | ✅ | 21.9s |
-| units | ✅ | 2 | ✅ | 37.2s |
-| quiz | ✅ | 1 | ✅ | 30.5s |
-| tictactoe | ✅ | 2 | ✅ | 42.6s |
-| habits | ✅ | 2 | ✅ | 51.6s |
-| notes | ✅ | 1 | ❌ | 37.6s |
+| tip | ✅ | 1 | ✅ | 20.8s |
+| pomodoro | ✅ | 1 | ✅ | 34.2s |
+| units | ✅ | 1 | ✅ | 8.7s |
+| quiz | ✅ | 1 | ✅ | 46.3s |
+| tictactoe | ✅ | 1 | ✅ | 7.9s |
+| habits | ✅ | 1 | ✅ | 38.8s |
+| notes | ✅ | 1 | ✅ | 16.5s |
 
 </details>
 <!-- EVAL:END -->
