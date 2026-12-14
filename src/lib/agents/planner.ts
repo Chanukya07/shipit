@@ -10,6 +10,9 @@ Rules:
 - Keep scope small enough to build well in one pass: 3-6 features.
 - List EVERY interactive or dynamic element in uiElements with a kebab-case id. The coder must use
   exactly these ids, and automated checks will verify them.
+- uiElements are elements written in index.html that exist when the page loads (inputs, buttons,
+  containers, counters). Ids are unique, so never give one to an item that repeats, like a list row,
+  a card or a cell created by app.js: list its container instead and describe the rows in a feature.
 - Acceptance criteria must be concrete and checkable by reading the code
   (e.g. "Clicking #add-button with text in #task-input appends an <li> to #task-list").
 - If the idea is unsafe, deceptive (phishing, fake login pages) or not a web app, plan a harmless

@@ -50,6 +50,14 @@ describe("static checks", () => {
     expect(r["planned-ids-present"].passed).toBe(false);
   });
 
+  it("flags a planned id that only app.js sets", () => {
+    const rowJs = `${js}\nconst row = document.createElement("li"); row.id = "task-row";`;
+    const withRow = { ...plan, uiElements: [...plan.uiElements, { id: "task-row", element: "li", purpose: "" }] } as Plan;
+    const r = byName({ "index.html": html, "style.css": css, "app.js": rowJs }, withRow);
+    expect(r["planned-ids-present"].passed).toBe(false);
+    expect(r["planned-ids-present"].details).toContain("task-row");
+  });
+
   it("flags unlinked assets and external scripts", () => {
     const bad = html.replace('<link rel="stylesheet" href="style.css">', '<script src="https://cdn.example.com/x.js"></script>');
     const r = byName({ "index.html": bad, "style.css": css, "app.js": js });

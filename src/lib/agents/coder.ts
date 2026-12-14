@@ -12,7 +12,10 @@ import {
 import { callModel, generateObject, type AgentContext } from "./base";
 
 const RULES = `Hard rules:
-- Use the exact element ids from the spec's uiElements.
+- Use the exact element ids from the spec's uiElements, and write every one of them in index.html.
+- Never give an id to an element app.js creates more than once (rows, cards, cells): use a class.
+- Feature-detect browser APIs that may be missing (navigator.clipboard, URL.createObjectURL) and
+  show a message instead of throwing.
 - Every id app.js looks up must exist in index.html (or be created by app.js before use).
 - No placeholders, TODOs or "rest of code" comments. Ship the whole thing.
 - Guard against empty input and keep the app from throwing at runtime.`;

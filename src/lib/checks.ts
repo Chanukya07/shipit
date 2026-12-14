@@ -103,13 +103,15 @@ export function runStaticChecks(files: FileMap, plan?: Plan): CheckResult[] {
 
   const ids = htmlIds(html);
   if (plan) {
-    const missingPlanned = plan.uiElements.map((e) => e.id).filter((id) => !ids.has(id) && !js.includes(id));
+    // Planned ids are the page's fixed UI, so they must be in the HTML at load. An id only set in JS
+    // (often on repeated rows) doesn't exist until something runs, and repeats if it does.
+    const missingPlanned = plan.uiElements.map((e) => e.id).filter((id) => !ids.has(id));
     results.push({
       name: "planned-ids-present",
       passed: missingPlanned.length === 0,
       severity: "blocker",
       details: missingPlanned.length
-        ? `Planned element ids not found in HTML or JS: ${missingPlanned.join(", ")}`
+        ? `Planned element ids missing from index.html (put them in the markup; use classes for repeated rows): ${missingPlanned.join(", ")}`
         : `All ${plan.uiElements.length} planned ids present`,
     });
   }

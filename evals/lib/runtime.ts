@@ -34,6 +34,15 @@ export async function runtimeSmokeTest(files: Record<string, string>, plan?: Pla
   window.alert = () => {};
   window.confirm = () => true;
   window.prompt = () => "test";
+  // Browser APIs jsdom lacks; a real browser has them, so a missing one isn't an app bug.
+  if (!window.navigator.clipboard) {
+    Object.defineProperty(window.navigator, "clipboard", {
+      value: { writeText: async () => {}, readText: async () => "" },
+    });
+  }
+  const url = window.URL as unknown as Record<string, unknown>;
+  if (typeof url.createObjectURL !== "function") url.createObjectURL = () => "blob:https://preview.shipit.local/x";
+  if (typeof url.revokeObjectURL !== "function") url.revokeObjectURL = () => {};
 
   await new Promise((r) => setTimeout(r, 300));
 
